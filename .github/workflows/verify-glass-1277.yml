@@ -1,4 +1,4 @@
-name: Verify Loom glass 1277 on Intel
+name: Verify glass after the portable renderer host change
 on:
   push:
     branches: [ci/verify-glass-1277]
@@ -13,22 +13,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 37c91ad9ea753f2c281051c9c0da80b37c94e390
+          ref: 896609afa382b5dc901277286a3a1c45c51c89e1
           fetch-depth: 2
           persist-credentials: false
-      - name: Run LoomUITests, full tests and two glass scenes on CA and GPUI
+      - name: Run the hosted glass tests, LoomUITests and all macOS tests
         shell: bash
         run: |
           #!/usr/bin/env bash
           set -euo pipefail
-          
+
           if [[ $(uname -s) != Darwin ]]; then
               echo 'LoomUITests and the CA and GPUI arena benchmarks need macOS.' >&2
               exit 2
           fi
           cd "$(git rev-parse --show-toplevel)"
-          base=63efc19c43c895f958b8db701bce1b313ea54de7
-          head=37c91ad9ea753f2c281051c9c0da80b37c94e390
+          base=c8e5debc26c0961d74d06e60548073476f0c1460
+          head=896609afa382b5dc901277286a3a1c45c51c89e1
           [[ $(git rev-parse HEAD) == "$head" ]]
           git diff --exit-code "$head"
           git diff --check "$base"..."$head"
@@ -41,17 +41,76 @@ jobs:
           swift --version
           git worktree add --detach "$results/base" "$base"
           flags=(-Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types)
+          swift build --build-tests "${flags[@]}"
+          failed=0
+          swift test --skip-build "${flags[@]}" --filter 'HostedGlassSlotTests|GlassOutlineTests|GPUIMirrorTests.testGlassPaintsOneRoundedFillAndContainersPaintNothing' 2>&1 | tee "$results/glass.log" || failed=1
+          swift test --skip-build "${flags[@]}" --filter LoomUITests 2>&1 | tee "$results/ui.log" || failed=1
+          grep 'HostedGlassSlotTests.*passed' "$results/glass.log" || failed=1
+          grep 'testGlassPaintsOneRoundedFillAndContainersPaintNothing.*passed' "$results/glass.log" || failed=1
+          swift test --skip-build "${flags[@]}" 2>&1 | tee "$results/all.log" || failed=1
+          exit "$failed"
+  arena:
+    if: github.repository == 'maximlafe/Loom'
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 896609afa382b5dc901277286a3a1c45c51c89e1
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Compare both glass scenes with their main-branch baseline on Apple Silicon
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=c8e5debc26c0961d74d06e60548073476f0c1460
+          test "$(git rev-parse HEAD)" = 896609afa382b5dc901277286a3a1c45c51c89e1
+          if [[ -d /Applications/Xcode_26.2.app ]]; then export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer; fi
+          sw_vers
+          xcodebuild -version
+          results=$(mktemp -d "${TMPDIR:-/tmp}/loom-glass-results.XXXXXXXX")
+          git worktree add --detach "$results/base" "$base"
+          flags=(-Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types)
           failed=0
           swift test "${flags[@]}" --filter 'HostedGlassSlotTests|GlassOutlineTests|GPUIMirrorTests.testGlassPaintsOneRoundedFillAndContainersPaintNothing' 2>&1 | tee "$results/glass.log" || failed=1
-          swift test "${flags[@]}" --filter LoomUITests 2>&1 | tee "$results/ui.log" || failed=1
-          grep 'HostedGlassSlotTests.*passed' "$results/ui.log" || failed=1
-          grep 'testGlassPaintsOneRoundedFillAndContainersPaintNothing.*passed' "$results/ui.log" || failed=1
-          swift test "${flags[@]}" 2>&1 | tee "$results/all.log" || failed=1
+          grep 'HostedGlassSlotTests.*passed' "$results/glass.log" || failed=1
+          grep 'testGlassPaintsOneRoundedFillAndContainersPaintNothing.*passed' "$results/glass.log" || failed=1
           for backend in ca gpui; do
               if [[ $backend == gpui ]]; then
+                  xcrun -f metal || xcodebuild -downloadComponent MetalToolchain || { failed=1; continue; }
                   bash Devkit/gpui/build.sh release || { failed=1; continue; }
                   (cd "$results/base" && bash Devkit/gpui/build.sh release) || { failed=1; continue; }
               fi
               tools/arena/arena duel --base "$results/base" --backend "$backend" --keep "$results/$backend" chat-glass-chrome player-morph-glass 2>&1 | tee "$results/$backend.log" || failed=1
           done
           exit "$failed"
+  test:
+    if: github.repository == 'maximlafe/Loom'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [all, release-glass]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 896609afa382b5dc901277286a3a1c45c51c89e1
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Import Swift signing keys
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        with:
+          swift-version: '6.2.3'
+      - run: |
+          swift --version
+          test "$(git rev-parse HEAD)" = 896609afa382b5dc901277286a3a1c45c51c89e1
+          scripts/unsafe-diff.sh c8e5debc26c0961d74d06e60548073476f0c1460 HEAD
+          git diff --check c8e5debc26c0961d74d06e60548073476f0c1460...HEAD
+      - name: Run every Linux test
+        if: matrix.suite == 'all'
+        run: swift test
+      - name: Run the glass suite in Release
+        if: matrix.suite == 'release-glass'
+        run: swift test -c release --filter 'LoomUIPortableTests.*Glass'
