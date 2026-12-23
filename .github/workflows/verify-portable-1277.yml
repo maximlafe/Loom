@@ -1,0 +1,38 @@
+name: Linux full suite and optimized glass tests
+on:
+  push:
+    branches: [ci/verify-glass-1277]
+    paths: [.github/workflows/verify-portable-1277.yml]
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.repository == 'maximlafe/Loom'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [all, release-glass]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 37c91ad9ea753f2c281051c9c0da80b37c94e390
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Import Swift signing keys
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        with:
+          swift-version: '6.2.3'
+      - run: |
+          swift --version
+          test "$(git rev-parse HEAD)" = 37c91ad9ea753f2c281051c9c0da80b37c94e390
+          scripts/unsafe-diff.sh HEAD~1 HEAD
+          git diff --check HEAD~1...HEAD
+      - name: Run every Linux test
+        if: matrix.suite == 'all'
+        run: swift test
+      - name: Run the glass suite in Release
+        if: matrix.suite == 'release-glass'
+        run: swift test -c release --filter 'LoomUIPortableTests.*Glass'
