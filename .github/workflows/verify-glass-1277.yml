@@ -1,0 +1,55 @@
+name: Verify Loom glass 1277
+on:
+  push:
+    branches: [ci/verify-glass-1277]
+    paths: [.github/workflows/verify-glass-1277.yml]
+permissions:
+  contents: read
+jobs:
+  mac:
+    if: github.repository == 'maximlafe/Loom'
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 37c91ad9ea753f2c281051c9c0da80b37c94e390
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Run LoomUITests, full tests and two glass scenes on CA and GPUI
+        shell: bash
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          
+          if [[ $(uname -s) != Darwin ]]; then
+              echo 'LoomUITests and the CA and GPUI arena benchmarks need macOS.' >&2
+              exit 2
+          fi
+          cd "$(git rev-parse --show-toplevel)"
+          base=63efc19c43c895f958b8db701bce1b313ea54de7
+          head=37c91ad9ea753f2c281051c9c0da80b37c94e390
+          [[ $(git rev-parse HEAD) == "$head" ]]
+          git diff --exit-code "$head"
+          git diff --check "$base"..."$head"
+          scripts/unsafe-diff.sh "$base" "$head"
+          results=$(mktemp -d "${TMPDIR:-/tmp}/loom-glass-results.XXXXXXXX")
+          echo "Reports will be saved in $results"
+          sw_vers
+          xcodebuild -version
+          swift --version
+          git worktree add --detach "$results/base" "$base"
+          flags=(-Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types)
+          failed=0
+          swift test "${flags[@]}" --filter LoomUITests 2>&1 | tee "$results/ui.log" || failed=1
+          grep 'HostedGlassSlotTests.*passed' "$results/ui.log" || failed=1
+          grep 'testGlassPaintsOneRoundedFillAndContainersPaintNothing.*passed' "$results/ui.log" || failed=1
+          swift test "${flags[@]}" 2>&1 | tee "$results/all.log" || failed=1
+          for backend in ca gpui; do
+              if [[ $backend == gpui ]]; then
+                  bash Devkit/gpui/build.sh release || { failed=1; continue; }
+                  (cd "$results/base" && bash Devkit/gpui/build.sh release) || { failed=1; continue; }
+              fi
+              tools/arena/arena duel --base "$results/base" --backend "$backend" --keep "$results/$backend" chat-glass-chrome player-morph-glass 2>&1 | tee "$results/$backend.log" || failed=1
+          done
+          exit "$failed"
