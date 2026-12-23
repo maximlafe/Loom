@@ -1,4 +1,4 @@
-name: Verify Loom glass 1277
+name: Verify Loom glass 1277 on Intel
 on:
   push:
     branches: [ci/verify-glass-1277]
@@ -8,7 +8,7 @@ permissions:
 jobs:
   mac:
     if: github.repository == 'maximlafe/Loom'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -35,12 +35,14 @@ jobs:
           scripts/unsafe-diff.sh "$base" "$head"
           results=$(mktemp -d "${TMPDIR:-/tmp}/loom-glass-results.XXXXXXXX")
           echo "Reports will be saved in $results"
+          if [[ -d /Applications/Xcode_26.2.app ]]; then export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer; fi
           sw_vers
           xcodebuild -version
           swift --version
           git worktree add --detach "$results/base" "$base"
           flags=(-Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types)
           failed=0
+          swift test "${flags[@]}" --filter 'HostedGlassSlotTests|GlassOutlineTests|GPUIMirrorTests.testGlassPaintsOneRoundedFillAndContainersPaintNothing' 2>&1 | tee "$results/glass.log" || failed=1
           swift test "${flags[@]}" --filter LoomUITests 2>&1 | tee "$results/ui.log" || failed=1
           grep 'HostedGlassSlotTests.*passed' "$results/ui.log" || failed=1
           grep 'testGlassPaintsOneRoundedFillAndContainersPaintNothing.*passed' "$results/ui.log" || failed=1
