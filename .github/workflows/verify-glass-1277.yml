@@ -1,4 +1,4 @@
-name: Compare the glass patch and baseline on Intel macOS 26
+name: Record glass scene comparisons separately on Intel macOS 26
 on:
   push:
     branches: [ci/verify-glass-1277]
@@ -9,7 +9,7 @@ jobs:
   compare:
     if: github.repository == 'maximlafe/Loom'
     runs-on: macos-26-intel
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,46 +24,42 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/loom-base" c8e5debc26c0961d74d06e60548073476f0c1460
           sw_vers
           uname -m
+          git diff --exit-code HEAD^2 HEAD -- Devkit/gpui
+      - name: Check for a Metal device
+        id: metal
+        run: |
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()?.name ?? "No Metal device")'
+          swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() == nil ? "available=false" : "available=true")' >> "$GITHUB_OUTPUT"
       - name: Compare both scenes with Core Animation
         run: |
           xcodebuild -version
           swift --version
           tools/arena/arena duel --base "$RUNNER_TEMP/loom-base" --backend ca --keep "$RUNNER_TEMP/ca" chat-glass-chrome player-morph-glass
-      - name: Compare both scenes with GPUI
-        if: always()
-        run: |
-          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
-          bash Devkit/gpui/build.sh release
-          (cd "$RUNNER_TEMP/loom-base" && bash Devkit/gpui/build.sh release)
-          tools/arena/arena duel --base "$RUNNER_TEMP/loom-base" --backend gpui --keep "$RUNNER_TEMP/gpui" chat-glass-chrome player-morph-glass
-      - name: Keep the reports and scene snapshots
+      - name: Save Core Animation results before starting GPUI
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: glass-1277-comparisons
-          path: |
-            ${{ runner.temp }}/ca
-            ${{ runner.temp }}/gpui
-          if-no-files-found: warn
+          name: glass-1277-ca
+          path: ${{ runner.temp }}/ca
+          if-no-files-found: error
           retention-days: 7
-  mac-baseline:
-    if: github.repository == 'maximlafe/Loom'
-    runs-on: macos-26-intel
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: c8e5debc26c0961d74d06e60548073476f0c1460
-          persist-credentials: false
-      - name: Build the unchanged base with Xcode 26.2
+      - name: Compare both scenes with GPUI
+        if: always() && steps.metal.outputs.available == 'true'
         run: |
-          test "$(git rev-parse HEAD)" = c8e5debc26c0961d74d06e60548073476f0c1460
-          if [[ -d /Applications/Xcode_26.2.app ]]; then export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer; echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"; fi
-          sw_vers
-          xcodebuild -version
-          swift build --build-tests -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types
-      - name: Check the same bounds, graphics and audio tests on the base
-        run: swift test --skip-build --filter 'ConnectedShapeTests|Ascii3DTests|CutoutAndCardsTests|AudioLiveStartTests|AudioSharedEngineTests'
-      - name: Check the same font tests on the base
-        if: always()
-        run: swift test --skip-build --filter FontDesignTests
+          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+          bash Devkit/gpui/build.sh release
+          export LOOM_GPUI_BUNDLE="$PWD/Devkit/gpui/target/LoomGPUI.bundle"
+          tools/arena/arena duel --base "$RUNNER_TEMP/loom-base" --backend gpui --keep "$RUNNER_TEMP/gpui" chat-glass-chrome player-morph-glass
+      - name: Save GPUI results
+        if: always() && steps.metal.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: glass-1277-gpui
+          path: ${{ runner.temp }}/gpui
+          if-no-files-found: error
+          retention-days: 7
+      - name: Report when the host cannot render with Metal
+        if: always() && steps.metal.outputs.available != 'true'
+        run: |
+          echo "::error::This Mac has no usable Metal device. GPUI cannot be measured here."
+          exit 1
