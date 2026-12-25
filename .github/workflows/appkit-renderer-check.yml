@@ -1,0 +1,155 @@
+name: AppKit chat actions in the native Mac host
+run-name: 'Native AppKit chat rows before and after · a4589534f95b2c0a9e121ac898a07625ef271c27'
+on:
+  push:
+    branches: ['ci/loom-access-3437']
+    paths: [.github/workflows/appkit-renderer-check.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    if: github.repository == 'maximlafe/Loom'
+    name: ${{ matrix.revision }} / ${{ matrix.suite }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {suite: appkit, os: macos-26-intel, revision: before}
+          - {suite: appkit, os: macos-26-intel, revision: after}
+    env:
+      CANDIDATE_SHA: 'a4589534f95b2c0a9e121ac898a07625ef271c27'
+      REFERENCE_SHA: '04d7f73293e4119a08e8da1eb2a2666b208496fa'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      LANG: en_US.UTF-8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.revision == 'before' && 'TelegramMessenger/Loom' || 'maximlafe/Loom' }}
+          ref: ${{ matrix.revision == 'before' && env.REFERENCE_SHA || env.CANDIDATE_SHA }}
+          path: ${{ matrix.revision }}
+          persist-credentials: false
+      - name: Check revision and set up evidence directory
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf 'Base %s\nHead %s\n' "$REFERENCE_SHA" "$CANDIDATE_SHA" | tee evidence/revisions.txt
+          for side in before after; do
+            if [[ -d "$side" ]]; then
+              expected="$CANDIDATE_SHA"
+              if [[ "$side" == before ]]; then expected="$REFERENCE_SHA"; fi
+              test "$(git -C "$side" rev-parse HEAD)" = "$expected"
+              git -C "$side" diff --exit-code
+            fi
+          done
+      - name: Select a usable Mac SDK and Swift compiler
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          sw_vers
+          for sdk in /Applications/Xcode_26.2.app/Contents/Developer "$(xcode-select -p)" /Applications/Xcode*.app/Contents/Developer; do
+            [[ -d "$sdk" ]] || continue
+            export DEVELOPER_DIR="$sdk"
+            if xcodebuild -version && xcrun --sdk macosx --show-sdk-path && xcrun swiftc -typecheck - <<< 'import AppKit'; then
+              echo "DEVELOPER_DIR=$sdk" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo '::error::No usable Xcode with a working SDK and an accepted license on this runner.'
+          exit 1
+      - name: Run the same chat row and test suites without building the separate desktop renderer
+        working-directory: ${{ matrix.revision }}
+        run: |
+          set -euo pipefail
+          out="$PWD/../evidence"
+          xcrun swift --version
+          unset LOOM_PORTABLE
+          temp="$RUNNER_TEMP/Loom"
+          mkdir -p "$temp"
+          git archive HEAD | tar -xf - -C "$temp"
+          cd "$temp"
+          cat > Tests/LoomUITests/ChatActionBaselineTests.swift <<'SWIFT'
+          import AppKit
+          import XCTest
+          @testable import LoomCompiler
+          import LoomCore
+          @testable import LoomUI
+
+          final class ChatActionBaselineTests: XCTestCase {
+              func testMacChatActionOrderAndDispatch() throws {
+                  _ = NSApplication.shared
+                  let source = """
+                  Rect().frame(width: 300, height: 50).onTap { emit("tap") }.accessibility("Chat").accessibilityAction(["Pin"]) { emit("own", action) }
+                      .reveal(leading: [["id": "read", "title": "Read"]],
+                  trailing: [["id": "pin", "title": "Pin"], ["id": "archive", "title": "Archive", "color": .red]]) { emit("swipe", action) }
+                  """
+                  let frame = CGRect(x: 0, y: 0, width: 300, height: 200)
+                  let view = LoomView(document: try LoomCompiler.compile(source), frame: frame, trust: .app)
+                  let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+                  window.isReleasedWhenClosed = false
+                  defer { window.close() }
+                  window.contentView = view
+                  var events: [String] = []
+                  view.onEmit = { name, args in
+                      events.append(([name] + args.map(\.text)).joined(separator: " "))
+                  }
+                  view.updateNow()
+                  let items = (view.accessibilityChildren() ?? []).compactMap { $0 as? LoomAccessibilityElement }
+                  let item = try XCTUnwrap(items.first)
+                  XCTAssertEqual(item.accessibilityLabel(), "Chat")
+                  let actions = try XCTUnwrap(item.accessibilityCustomActions())
+                  print("Mac action names", actions.map(\.name))
+                  XCTAssertEqual(actions.map(\.name), ["Read", "Archive", "Pin"])
+                  let expected = ["swipe read", "swipe archive", "own 0"]
+                  for (index, action) in actions.enumerated() {
+                      XCTAssertEqual(action.handler?(), true)
+                      view.updateNow()
+                      print("Mac action", index, action.name, events)
+                      XCTAssertEqual(events, Array(expected.prefix(index + 1)))
+                  }
+                  XCTAssertEqual(events, expected)
+              }
+          }
+          SWIFT
+
+          cat >> Package.swift <<'SWIFT'
+
+          package.products.removeAll { $0.name == "LoomRenderer" }
+          package.targets.removeAll { $0.name == "LoomRenderer" }
+          let chatActions: [String: [String]] = [
+              "LoomTests": ["AccessibilityActionTests.swift"],
+              "LoomUITests": ["AccessibilityLabelTests.swift", "AccessibilityGroupRefreshTests.swift", "HorizontalReorderTests.swift", "ChatActionBaselineTests.swift", "AccessibilityScrollAreas.swift", "AccessibilityAdjustableTests.swift", "AccessibilityDisplayTests.swift"]
+          ]
+          package.targets.removeAll { $0.type == .test && chatActions[$0.name] == nil }
+          for target in package.targets {
+              if let files = chatActions[target.name] { target.sources = files }
+          }
+          SWIFT
+          flags=(--build-system native -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types)
+          failed=0
+          swift test "${flags[@]}" --filter 'ChatActionBaselineTests|AccessibilityActionTests|AccessibilityLabelTests|AccessibilityGroupRefreshTests|HorizontalReorderTests|AccessibilityAdjustableTests|AccessibilityDisplayTests|AccessibilityScrollAreaTests' 2>&1 | tee "$out/mac.log" || failed=1
+          markers=(testMacChatActionOrderAndDispatch testVoiceOverOffersTheSwipeActionsOfARow testVoiceOverMovesEarlierAndLater testNamedActionsKeepTheirIndexesAndRejectUnavailableActions)
+          if [[ "${{ matrix.revision }}" == after ]]; then
+            markers+=(testSpokenSwipesUseTheSameFallbackAndFilteringAsTheButtons testAnUnchangedNameDoesNotAuthorizeADifferentAction testCustomActionsKeepTheSpokenOrderAndTheirOriginalArguments testANamedActionReplacesAHeldSwipeWithTheSameTitle)
+          fi
+          for marker in "${markers[@]}"; do
+            grep -E "$marker.*passed" "$out/mac.log" || { echo "::error::Missing passing test $marker"; failed=1; }
+          done
+          exit "$failed"
+      - name: Save logs, images and raw samples even when a test fails
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: access-3437-${{ matrix.revision }}-${{ matrix.suite }}-${{ matrix.os }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
