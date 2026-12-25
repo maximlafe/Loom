@@ -682,20 +682,22 @@ impl Cache {
         while freed < needed {
             let largest = self
                 .pool
-                .keys()
-                .copied()
-                .filter(|page| is_scratch_page(*page, lengths) && texture_bytes(*page) >= crate::budget::scratch_page_bytes(PAGE / 2))
-                .max_by_key(|page| texture_bytes(*page));
-            let Some(page) = largest else { return };
-            let spares = self.pool.get_mut(&page).map_or(0, |spares| {
-                spares.pop();
-                spares.len()
-            });
-            if spares == 0 {
+                .iter_mut()
+                .filter_map(|(&page, spares)| {
+                    let bytes = texture_bytes(page);
+                    (!spares.is_empty()
+                        && bytes >= crate::budget::scratch_page_bytes(PAGE / 2)
+                        && is_scratch_page(page, lengths))
+                        .then_some((bytes, page, spares))
+                })
+                .max_by_key(|(bytes, _, _)| *bytes);
+            let Some((bytes, page, spares)) = largest else { return };
+            spares.pop();
+            if spares.is_empty() {
                 self.pool.remove(&page);
             }
-            freed += texture_bytes(page);
-            self.pool_bytes = self.pool_bytes.saturating_sub(texture_bytes(page));
+            freed += bytes;
+            self.pool_bytes = self.pool_bytes.saturating_sub(bytes);
         }
     }
 
@@ -1592,6 +1594,22 @@ mod tests {
         cache.frame = 3;
         write_source_key(&mut cache.lookup_key, k3.iter().copied(), 1.0, area);
         assert!(cache.lookup_layer_stable());
+    }
+
+    #[test]
+    fn making_way_skips_a_page_already_taken_from_the_pool() {
+        let mut cache = Cache::default();
+        let full = (PAGE, PAGE);
+        let half = (PAGE, PAGE / 2);
+        let short = (PAGE, crate::budget::SHORT_PAGE_HEIGHT);
+        for size in [full, half, short] {
+            cache.return_target(size, None, false);
+        }
+        assert!(matches!(cache.take_target(full, true), Some(None)));
+        cache.make_way((PAGE / 2, PAGE / 2));
+        assert!(!cache.pool.contains_key(&half));
+        assert_eq!(cache.pool_bytes, texture_bytes(short));
+        assert_eq!(cache.target_bytes(), (0, 0));
     }
 
     #[test]
