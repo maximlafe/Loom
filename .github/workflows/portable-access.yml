@@ -1,0 +1,134 @@
+name: Check portable test results on both revisions
+run-name: 'Portable checks · 18bf42ff8b2d36e00ae257d3094e548def273177'
+on:
+  push:
+    branches: ['ci/loom-access-3437']
+    paths: [.github/workflows/portable-access.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'maximlafe/Loom'
+    name: ${{ matrix.revision }} / ${{ matrix.suite }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        suite: [root]
+        revision: [before, after]
+    env:
+      CANDIDATE_SHA: '18bf42ff8b2d36e00ae257d3094e548def273177'
+      REFERENCE_SHA: '5c392c7c9f31eb1e5c0e22c11ad6ac78fe484fd4'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      LANG: en_US.UTF-8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep source and documentation line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.revision == 'before' && 'TelegramMessenger/Loom' || 'maximlafe/Loom' }}
+          ref: ${{ matrix.revision == 'before' && env.REFERENCE_SHA || env.CANDIDATE_SHA }}
+          path: ${{ matrix.revision }}
+          persist-credentials: false
+      - name: Check revision and set up evidence directory
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf 'Base %s\nHead %s\n' "$REFERENCE_SHA" "$CANDIDATE_SHA" | tee evidence/revisions.txt
+          for side in before after; do
+            if [[ -d "$side" ]]; then
+              expected="$CANDIDATE_SHA"
+              if [[ "$side" == before ]]; then expected="$REFERENCE_SHA"; fi
+              test "$(git -C "$side" rev-parse HEAD)" = "$expected"
+              git -C "$side" diff --exit-code
+            fi
+          done
+      - name: Linux toolchain keys and native libraries
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Record Swift and Python versions
+        run: |
+          set -euo pipefail
+          swift --version | tee evidence/swift.txt
+          python3 --version || python --version
+      - name: Run accessibility tests and check the same menu and view measurements
+        working-directory: ${{ matrix.revision }}
+        run: |
+          set -euo pipefail
+          out="$PWD/../evidence"
+          flags=(--build-system native)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export MSYS2_ARG_CONV_EXCL=/STACK:
+            flags+=(-Xlinker /STACK:8388608)
+          fi
+          swift test "${flags[@]}" --filter 'AccessibilityActionTests|AccessibilityActionsTests' 2>&1 | tee "$out/access.log"
+          grep -E 'testARowOffersItsSwipesToTheViewsInside.*passed' "$out/access.log"
+          if [[ "${{ matrix.revision }}" == after ]]; then
+            grep -E 'testAnUnchangedNameDoesNotAuthorizeADifferentAction.*passed' "$out/access.log"
+          fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            failures=0
+            for i in {1..15}; do
+              swift test "${flags[@]}" --skip-build --filter 'PortableLoomViewTests.testMetricsKeepTheLastUpdateAndCountHostedLayers' 2>&1 | tee "$out/timer-$i.log" || failures=$((failures+1))
+              grep -E 'testMetricsKeepTheLastUpdateAndCountHostedLayers.*(passed|failed)' "$out/timer-$i.log"
+            done
+            echo "Render timer failures $failures out of 15" | tee -a "$GITHUB_STEP_SUMMARY"
+            test "$failures" == 0
+          else
+            binary="$(swift build --build-system native --show-bin-path)/LoomPackageTests.xctest"
+            python3 -B - "$binary" "$out" <<'PYTHON'
+          import sys, re, subprocess
+          from pathlib import Path
+          binary, out = sys.argv[1:]
+          allTests = subprocess.check_output([binary,'-l'],text=True).splitlines()
+          tests = [t for t in allTests if t.startswith("LoomUIPortableTests.")]
+          assert len(tests)>4000 and len(set(tests))==len(tests)
+          print("Portable UI test count",len(tests),flush=True)
+          failed=[]
+          for start in range(0,len(tests),450):
+              batch=tests[start:start+450]
+              cmd=','.join(batch)
+              assert len(cmd.encode()) < 119000
+              path=Path(out)/f"part-{start:04}.log"
+              with path.open('w') as stream:
+                  status=subprocess.run([binary,cmd],stdout=stream,stderr=subprocess.STDOUT).returncode
+              result=path.read_text(errors="replace")
+              lines=re.findall(r"Executed [0-9]+ tests?,.*",result)
+              if status or not lines or not lines[-1].startswith(f"Executed {len(batch)} tests,"):
+                  failed.append(start)
+                  print(*[s[:350] for s in result.splitlines() if ": error:" in s or " failed (" in s][:20],sep=chr(10))
+              print(start,lines[-1] if lines else result[-350:],flush=True)
+          print('Failed batches',failed)
+          sys.exit(bool(failed))
+          PYTHON
+          fi
+      - name: Save logs, images and raw samples even when a test fails
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: access-3437-${{ matrix.revision }}-${{ matrix.suite }}-${{ matrix.os }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
