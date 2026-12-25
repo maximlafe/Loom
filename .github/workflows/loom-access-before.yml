@@ -1,0 +1,144 @@
+name: Reproduce Loom accessibility order before 3437
+on:
+  push:
+    branches: [ci/loom-access-3437]
+    paths: [.github/workflows/loom-access-before.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  before:
+    if: github.repository == 'maximlafe/Loom'
+    name: Chat actions on ${{ matrix.os }} at 5c392c7c
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, ubuntu-24.04]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 5c392c7c9f31eb1e5c0e22c11ad6ac78fe484fd4
+          persist-credentials: false
+      - name: Show the exact scene and the three original Desktop assertions
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 5c392c7c9f31eb1e5c0e22c11ad6ac78fe484fd4
+          git diff --exit-code
+          sed -n '14,17p;663,672p' Devkit/desktop/Tests/LoomDesktopTests/SwipeTests.swift
+      - name: Select the Xcode SDK used in xplat.yml
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          if [[ -d /Applications/Xcode_26.2.app ]]; then sudo xcode-select --switch /Applications/Xcode_26.2.app; fi
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+          xcrun swiftc -typecheck - <<< 'import AppKit'
+      - name: Import Swift keys and install GPUI headers
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - name: Verify the selected toolchain
+        run: |
+          set -euo pipefail
+          swift --version | tee "$RUNNER_TEMP/toolchain.txt"
+          grep -F 'Swift version 6.2.3' "$RUNNER_TEMP/toolchain.txt"
+      - name: Mac LoomUI, Read Archive Pin and handlers 0 1 2
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          unset LOOM_PORTABLE
+          temp="$RUNNER_TEMP/Loom"
+          mkdir -p "$temp"
+          git archive HEAD | tar -xf - -C "$temp"
+          cd "$temp"
+          cat > Tests/LoomUITests/ChatActionBaselineTests.swift <<'SWIFT'
+          import AppKit
+          import XCTest
+          @testable import LoomCompiler
+          import LoomCore
+          @testable import LoomUI
+
+          final class ChatActionBaselineTests: XCTestCase {
+              func testMacChatActionOrderAndDispatch() throws {
+                  _ = NSApplication.shared
+                  let source = """
+                  Rect().frame(width: 300, height: 50).onTap { emit("tap") }.accessibility("Chat").accessibilityAction(["Pin"]) { emit("own", action) }
+                      .reveal(leading: [["id": "read", "title": "Read"]],
+                  trailing: [["id": "pin", "title": "Pin"], ["id": "archive", "title": "Archive", "color": .red]]) { emit("swipe", action) }
+                  """
+                  let frame = CGRect(x: 0, y: 0, width: 300, height: 200)
+                  let view = LoomView(document: try LoomCompiler.compile(source), frame: frame, trust: .app)
+                  let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+                  window.isReleasedWhenClosed = false
+                  defer { window.close() }
+                  window.contentView = view
+                  var events: [String] = []
+                  view.onEmit = { name, args in
+                      events.append(([name] + args.map(\.text)).joined(separator: " "))
+                  }
+                  view.updateNow()
+                  let items = (view.accessibilityChildren() ?? []).compactMap { $0 as? LoomAccessibilityElement }
+                  let item = try XCTUnwrap(items.first)
+                  XCTAssertEqual(item.accessibilityLabel(), "Chat")
+                  let actions = try XCTUnwrap(item.accessibilityCustomActions())
+                  print("Mac action names", actions.map(\.name))
+                  XCTAssertEqual(actions.map(\.name), ["Read", "Archive", "Pin"])
+                  let expected = ["swipe read", "swipe archive", "own 0"]
+                  for (index, action) in actions.enumerated() {
+                      XCTAssertEqual(action.handler?(), true)
+                      view.updateNow()
+                      print("Mac action", index, action.name, events)
+                      XCTAssertEqual(events, Array(expected.prefix(index + 1)))
+                  }
+                  XCTAssertEqual(events, expected)
+              }
+          }
+          SWIFT
+          flags=(-Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types)
+          swift test -c debug --filter 'ChatActionBaselineTests|AccessibilityLabelTests.testVoiceOverOffersTheSwipeActionsOfARow' "${flags[@]}" 2>&1 | tee "$RUNNER_TEMP/mac.log"
+          grep -E 'testMacChatActionOrderAndDispatch.*passed' "$RUNNER_TEMP/mac.log"
+          grep -E 'testVoiceOverOffersTheSwipeActionsOfARow.*passed' "$RUNNER_TEMP/mac.log"
+      - name: Build GPUI from the original lockfile with capture
+        if: runner.os == 'Linux'
+        working-directory: Devkit/gpui
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          rev=e66a0f5de1dda84b5acd9c23f458ed5cfb6fdef6
+          grep -F "https://github.com/TelegramMessenger/gpui?rev=$rev#$rev" Cargo.lock | sort -u
+          library=$(cargo rustc --locked --lib --crate-type cdylib --features capture --message-format=json-render-diagnostics -- -C link-arg=-Wl,-soname,libloom_gpui.so | python3 ../desktop/package-library.py libloom_gpui.so)
+          test -s "$library/libloom_gpui.so"
+          sha256sum "$library/libloom_gpui.so"
+          echo "LOOM_HOST_LIBRARY=$library" >> "$GITHUB_ENV"
+      - name: Linux LoomDesktop, Pin Read Archive and handlers 0 1 2
+        if: runner.os == 'Linux'
+        working-directory: Devkit/desktop
+        run: |
+          set -euo pipefail
+          unset LOOM_PLATFORM_SERVICES
+          export LD_LIBRARY_PATH="$LOOM_HOST_LIBRARY:${LD_LIBRARY_PATH:-}"
+          swift test --build-system native -c debug --filter 'SwipeTests.testAssistiveClientsGetTheOptionsAsActions' 2>&1 | tee "$RUNNER_TEMP/linux.log"
+          grep -E 'testAssistiveClientsGetTheOptionsAsActions.*passed' "$RUNNER_TEMP/linux.log"
+          echo 'Existing test verified Pin, Read, Archive and own 0, swipe read, swipe archive.'
+      - name: Verify tracked sources remain unchanged
+        if: always()
+        run: git diff --exit-code HEAD
