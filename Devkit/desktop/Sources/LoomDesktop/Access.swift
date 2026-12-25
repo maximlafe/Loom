@@ -72,7 +72,8 @@ struct Access {
         var text: FieldSpeech?
         var speaks = false
         var allowed: Allowed = []
-        var names: [String] = []
+        var actions = LoomAccessibilityActions()
+        var names: [String] { actions.names }
         var link: String?
         var panel: AnyObject?
         var owner: AnyObject?
@@ -87,7 +88,7 @@ struct Access {
             if on == nil, range == nil, element.isInteractive, !Field.takes(element), !value.hasSuffix(loading) { node.value += value.isEmpty ? loading : ", " + loading }
             node.enabled = false
             node.allowed = []
-            node.names = []
+            node.actions = LoomAccessibilityActions()
             return node
         }
 
@@ -203,8 +204,7 @@ struct Access {
             node.allowed.formUnion(allowed(e, link: node.link != nil))
             node.text = [.field, .area, .search].contains(node.role) ? fieldText(e) : nil
             if node.text != nil, !s.disabled { node.allowed.insert(.select) }
-            let swipes = LoomSwipeAction.offered(to: e)?.options.map(\.title) ?? []
-            node.names = screen.rowMoves(e).map(\.name) + LoomNamedAction.offered(by: e).map(\.name) + swipes + screen.chartSteps(e).map(\.name)
+            node.actions = LoomAccessibilityActions(for: e, moves: screen.rowMoves(e), charts: screen.chartSteps(e))
             if hidesText { (node.value, node.range) = ("", nil) }
             add([node])
             if node.link == nil, text?.links.isEmpty == false { add(links(e)) }
