@@ -62,7 +62,7 @@ extension LoomView {
     func customActions(for e: Element) -> [LoomAccessibilityAction] {
         let moves = reorderActions(for: e)
         let list = LoomAccessibilityActions(for: e, moves: moves?.actions ?? [], charts: chartSteps(for: e))
-        let actions = list.actions(controls: sliderActions(for: e) + segmentActions(for: e)) { [weak self, weak e, weak row = list.row, weak group = moves?.group] command in
+        let actions = list.actions(controls: sliderActions(for: e) + segmentActions(for: e)) { [weak self, weak e, weak row = list.row, weak group = moves?.group] command, name in
             guard let self, let e else { return false }
             switch command {
             case let .move(offset):
@@ -70,7 +70,8 @@ extension LoomView {
                 return self.accessibilityMove(group, by: offset)
             case let .swipe(id, action):
                 guard let row, self.isAttached(row), row.style.onReveal == action,
-                      let swipe = LoomSwipeAction.offered(to: e), swipe.row === row, swipe.options.contains(where: { $0.id == id }) else { return false }
+                      let swipe = LoomSwipeAction.labels(for: e, excluding: LoomNamedAction.offered(by: e)),
+                      swipe.row === row, swipe.options.contains(where: { $0.id == id && $0.title == name }) else { return false }
                 self.runtime.perform(action: action, on: row, arguments: [.string(id)])
             case let .chart(step): return self.performChartStep(step, on: e)
             case let .named(named):

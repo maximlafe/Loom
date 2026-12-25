@@ -182,12 +182,11 @@ struct Access {
             }
         }
         let inside = Self.clips(e) ? area.intersection(bounds(e)) : area
-        func add(_ nodes: [Node]) {
-            for var node in nodes {
-                cut(&node, to: area)
-                found.append(node)
-            }
+        func add(_ node: inout Node) {
+            cut(&node, to: area)
+            found.append(node)
         }
+        func add(_ nodes: [Node]) { for var node in nodes { add(&node) } }
         if let inner = embedded(e) { return found.append(contentsOf: inner.accessNodes(readsSensitive: readsSensitive, in: area.intersection(bounds(e)), isEmbedded: true)) }
         if hidesText, Field.takes(e) || [.text, .segments, .timePicker, .codeField, .tokenField].contains(e.kind) { return add(secret(e)) }
         if e.kind == .segments { return add(segments(e)) }
@@ -206,7 +205,7 @@ struct Access {
             if node.text != nil, !s.disabled { node.allowed.insert(.select) }
             node.actions = LoomAccessibilityActions(for: e, moves: screen.rowMoves(e), charts: screen.chartSteps(e))
             if hidesText { (node.value, node.range) = ("", nil) }
-            add([node])
+            add(&node)
             if node.link == nil, text?.links.isEmpty == false { add(links(e)) }
             guard Self.exposesChildren(e) else {
                 guard let focus, LoomFocusTraversal.speaks(focus, inside: e, readsSensitive: readsSensitive) else { return }

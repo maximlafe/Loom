@@ -99,11 +99,29 @@ final class AccessibilityActionTests: XCTestCase {
         let expected: [LoomAccessibilityActions.Command] = [.move(-1), .swipe(id: "read", action: try XCTUnwrap(view.style.onReveal)), .chart(.page(1)), .named(named)]
         XCTAssertEqual(list.names.indices.compactMap { list.selection(at: Double($0), matching: list) }, expected)
         var calls: [LoomAccessibilityActions.Command] = []
-        let actions = list.actions(controls: [.init(name: "Up") { true }]) { calls.append($0); return true }
+        let actions = list.actions(controls: [.init(name: "Up") { true }]) { command, name in
+            XCTAssertEqual(name, list.names[calls.count])
+            calls.append(command)
+            return true
+        }
         XCTAssertEqual(actions.map(\.name), ["Earlier", "Read", "Up", "More", "Pin"])
         XCTAssertTrue(actions.allSatisfy { $0.handler() })
         XCTAssertEqual(calls, expected)
         for value in [-1, 0.5, 4, .nan, .infinity] { XCTAssertNil(list.selection(at: value, matching: list)) }
+    }
+
+    func testSpokenSwipesUseTheSameFallbackAndFilteringAsTheButtons() throws {
+        let view = try root("""
+        Rect().reveal(leading: [["id": "Read", "icon": "eye", "color": .red], ["id": "skip", "title": ""]],
+            trailing: [["id": "later", "title": "Later", "destructive": true]]) { }
+        """)
+        let buttons = try XCTUnwrap(LoomSwipeAction.offered(to: view)).options
+        let actions = LoomAccessibilityActions(for: view, moves: [], charts: [])
+        XCTAssertEqual(actions.names, ["Read", "Later"])
+        XCTAssertEqual(buttons.map(\.title), actions.names)
+        XCTAssertEqual(buttons.first?.icon, "eye")
+        XCTAssertEqual(buttons.last?.destructive, true)
+        XCTAssertEqual(LoomSwipeAction.action(for: "skip", of: view), view.style.onReveal)
     }
 
     func testAnUnchangedNameDoesNotAuthorizeADifferentAction() throws {

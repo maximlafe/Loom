@@ -122,8 +122,9 @@ final class AccessibilityLabelTests: XCTestCase {
             let (view, items) = try elements("""
             state log = []
             state readID = "read"
+            state readTitle = "Read"
             HStack { Text("Anna"); Spacer() }.fillWidth()\(row)
-                .reveal(leading: [["id": readID, "title": "Read"]], trailing: [["id": "pin", "title": "Pin"], ["id": "archive", "title": "Archive"]]) { log = log + [action] }
+                .reveal(leading: [["id": readID, "title": readTitle]], trailing: [["id": "pin", "title": "Pin"], ["id": "archive", "title": "Archive"]]) { log = log + [action] }
             """)
             let item = try XCTUnwrap(items.first)
             let element = try XCTUnwrap(item.element)
@@ -140,6 +141,10 @@ final class AccessibilityLabelTests: XCTestCase {
             XCTAssertEqual(updated.map(\.name), names, row)
             XCTAssertEqual(actions.first?.handler?(), false, row)
             XCTAssertEqual(updated.first?.handler?(), true, row)
+            XCTAssertEqual(view.runtime.value(of: "log"), .list((expected + ["readAll"]).map(Value.string)), row)
+            view.runtime.set("readTitle", .string("Mark all as read"))
+            view.updateNow()
+            XCTAssertEqual(updated.first?.handler?(), false, row)
             XCTAssertEqual(view.runtime.value(of: "log"), .list((expected + ["readAll"]).map(Value.string)), row)
         }
     }
