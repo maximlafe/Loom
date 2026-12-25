@@ -1,0 +1,426 @@
+name: Paired Linux Release chat actions
+run-name: 'Release chat actions · de1131e7afa5489c5f3214bea3168874d1716d3a'
+on:
+  push:
+    branches: ['ci/loom-access-3437']
+    paths: [.github/workflows/fast-compare.yml]
+
+permissions:
+  contents: read
+
+env:
+  REFERENCE_SHA: '5c392c7c9f31eb1e5c0e22c11ad6ac78fe484fd4'
+  CANDIDATE_SHA: 'de1131e7afa5489c5f3214bea3168874d1716d3a'
+  LANG: en_US.UTF-8
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gpui:
+    if: github.repository == 'maximlafe/Loom'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: maximlafe/Loom
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: Loom
+          persist-credentials: false
+      - name: Build GPUI once for both sides
+        working-directory: Loom/Devkit/gpui
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg imagemagick libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xauth xvfb
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          name=libloom_gpui.so
+          library=$(cargo rustc --release --locked --lib --crate-type cdylib --features capture --message-format=json-render-diagnostics -- -C link-arg=-Wl,-soname,libloom_gpui.so | python3 ../desktop/package-library.py "$name")
+          mkdir "$GITHUB_WORKSPACE/gpui"
+          cp "$library/$name" "$GITHUB_WORKSPACE/gpui/"
+          git rev-parse HEAD:Devkit/gpui > "$GITHUB_WORKSPACE/gpui/tree"
+          cd "$GITHUB_WORKSPACE/gpui"
+          test -s "$name"
+          sha256sum "$name" | tee digest
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: access-gpui
+          path: gpui/
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    if: github.repository == 'maximlafe/Loom'
+    needs: gpui
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [before, after]
+    env:
+      SIDE: ${{ matrix.side }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.side == 'before' && 'TelegramMessenger/Loom' || 'maximlafe/Loom' }}
+          ref: ${{ matrix.side == 'before' && env.REFERENCE_SHA || env.CANDIDATE_SHA }}
+          path: source
+          persist-credentials: false
+      - name: Install Linux dependencies and import Swift keys
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg imagemagick libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xauth xvfb
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: access-gpui
+          path: gpui
+      - name: Verify the shared library and toolchain
+        run: |
+          set -euo pipefail
+          (cd gpui && sha256sum -c digest)
+          swift --version | tee swift-version.txt
+          grep -F 'Swift version 6.2.3' swift-version.txt
+          echo "LOOM_HOST_LIBRARY=$PWD/gpui" >> "$GITHUB_ENV"
+      - name: Build the Release app and a test bundle containing only the chat probe
+        run: |
+          set -euo pipefail
+          expected="$CANDIDATE_SHA"
+          if [[ "$SIDE" == before ]]; then expected="$REFERENCE_SHA"; fi
+          test "$(git -C source rev-parse HEAD)" = "$expected"
+          test "$(git -C source rev-parse HEAD:Devkit/gpui)" = "$(cat gpui/tree)"
+          mkdir Loom payload
+          git -C source archive HEAD | tar -xf - -C Loom
+          printf '%s\n' "$expected" > payload/commit
+          cp swift-version.txt gpui/digest gpui/tree payload/
+          cd Loom/Devkit/desktop
+          probe=Tests/LoomDesktopTests/AccessOrderProbe.swift
+          test ! -e "$probe"
+          cat > "$probe" <<'PROBE'
+          @testable import LoomDesktop
+          import Foundation
+          import LoomCompiler
+          import LoomCore
+          import XCTest
+
+          final class AccessOrderProbe: XCTestCase {
+              func testChatActions() throws {
+                  let env = ProcessInfo.processInfo.environment
+                  let scene = try XCTUnwrap(env["LOOM_PROBE_SCENE"])
+                  let side = try XCTUnwrap(env["LOOM_PROBE_SIDE"])
+                  let source = try String(contentsOfFile: scene, encoding: .utf8)
+                  let size = CGSize(width: 300, height: 200)
+                  let screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:])
+                  var events = [String]()
+                  screen.emitted = { name, args in
+                      events.append(([name] + args.map(\.text)).joined(separator: " "))
+                      return true
+                  }
+                  screen.frame(size, scale: 1, time: 0)
+                  let node = try XCTUnwrap(screen.accessNodes().first { $0.label == "Chat" })
+                  let before = side == "before"
+                  XCTAssertEqual(node.names, before ? ["Pin", "Read", "Archive"] : ["Read", "Archive", "Pin"])
+                  for index in 0..<3 {
+                      screen.perform(node, .named, value: Double(index), text: "")
+                  }
+                  XCTAssertEqual(events, before ? ["own 0", "swipe read", "swipe archive"] : ["swipe read", "swipe archive", "own 0"])
+                  var emitted = 0
+                  screen.emitted = { _, _ in
+                      emitted += 1
+                      return true
+                  }
+                  func list(_ count: Int) -> Int {
+                      var total = 0
+                      for _ in 0..<count {
+                          for item in screen.accessNodes() { total += item.names.count }
+                      }
+                      return total
+                  }
+                  func invoke(_ count: Int) {
+                      for index in 0..<count {
+                          screen.perform(node, .named, value: Double(index % 3), text: "")
+                      }
+                  }
+                  let count = 6000
+                  XCTAssertEqual(list(300), 900)
+                  invoke(300)
+                  emitted = 0
+                  let start = DispatchTime.now().uptimeNanoseconds
+                  let total = list(count)
+                  let middle = DispatchTime.now().uptimeNanoseconds
+                  invoke(count)
+                  let end = DispatchTime.now().uptimeNanoseconds
+                  XCTAssertEqual(total, count * 3)
+                  XCTAssertEqual(emitted, count)
+                  print("LOOM_PROBE", side, (middle - start) / UInt64(count), (end - middle) / UInt64(count))
+              }
+          }
+          PROBE
+          cat >> Package.swift <<'MANIFEST'
+
+          package.targets.removeAll { $0.type == .test && $0.name != "LoomDesktopTests" }
+          package.targets.first { $0.name == "LoomDesktopTests" }!.sources = ["AccessOrderProbe.swift"]
+          MANIFEST
+          flags=(--build-system native -c release --jobs 3 -Xswiftc -enable-testing)
+          swift build "${flags[@]}" --build-tests
+          bin=$(swift build "${flags[@]}" --show-bin-path)
+          if [[ ! -x "$bin/LoomDesktop" ]]; then swift build "${flags[@]}" --product LoomDesktop; fi
+          test -x "$bin/LoomDesktop"
+          test -x "$bin/LoomDesktopPackageTests.xctest"
+          shopt -s nullglob
+          cp -aL "$bin/LoomDesktop" "$bin/LoomDesktopPackageTests.xctest" "$bin"/*.resources "$bin"/*.bundle "$bin"/*.so* "$GITHUB_WORKSPACE/payload/"
+          cd "$GITHUB_WORKSPACE"
+          git -C source diff --exit-code
+          (cd payload && sha256sum LoomDesktop LoomDesktopPackageTests.xctest | tee binaries)
+          tar -cf "$SIDE.tar" -C payload .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: chat-${{ matrix.side }}
+          path: ${{ matrix.side }}.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  compare:
+    if: github.repository == 'maximlafe/Loom'
+    needs: [gpui, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Install Linux dependencies and import Swift keys
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg imagemagick libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xauth xvfb
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: access-gpui
+          path: gpui
+      - name: Verify the shared library and toolchain
+        run: |
+          set -euo pipefail
+          (cd gpui && sha256sum -c digest)
+          swift --version | tee swift-version.txt
+          grep -F 'Swift version 6.2.3' swift-version.txt
+          echo "LOOM_HOST_LIBRARY=$PWD/gpui" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: chat-before
+          path: .
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: chat-after
+          path: .
+      - name: Compare both builds on one machine and check every handler
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          cat > evidence/chat.loom <<'SCENE'
+          VStack(spacing: 0) {
+              Text("Alice").frame(width: 300, height: 50)
+              Rect().fill(.blue).frame(width: 300, height: 50).onTap { emit("tap") }.accessibility("Chat").accessibilityAction(["Pin"]) { emit("own", action) }
+                  .reveal(leading: [["id": "read", "title": "Read"]], trailing: [["id": "pin", "title": "Pin"], ["id": "archive", "title": "Archive", "color": .red]]) { emit("swipe", action) }
+              Text("Messages").frame(width: 300, height: 50)
+          }
+          SCENE
+          cat > evidence/AccessOrderProbe.swift <<'PROBE'
+          @testable import LoomDesktop
+          import Foundation
+          import LoomCompiler
+          import LoomCore
+          import XCTest
+
+          final class AccessOrderProbe: XCTestCase {
+              func testChatActions() throws {
+                  let env = ProcessInfo.processInfo.environment
+                  let scene = try XCTUnwrap(env["LOOM_PROBE_SCENE"])
+                  let side = try XCTUnwrap(env["LOOM_PROBE_SIDE"])
+                  let source = try String(contentsOfFile: scene, encoding: .utf8)
+                  let size = CGSize(width: 300, height: 200)
+                  let screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:])
+                  var events = [String]()
+                  screen.emitted = { name, args in
+                      events.append(([name] + args.map(\.text)).joined(separator: " "))
+                      return true
+                  }
+                  screen.frame(size, scale: 1, time: 0)
+                  let node = try XCTUnwrap(screen.accessNodes().first { $0.label == "Chat" })
+                  let before = side == "before"
+                  XCTAssertEqual(node.names, before ? ["Pin", "Read", "Archive"] : ["Read", "Archive", "Pin"])
+                  for index in 0..<3 {
+                      screen.perform(node, .named, value: Double(index), text: "")
+                  }
+                  XCTAssertEqual(events, before ? ["own 0", "swipe read", "swipe archive"] : ["swipe read", "swipe archive", "own 0"])
+                  var emitted = 0
+                  screen.emitted = { _, _ in
+                      emitted += 1
+                      return true
+                  }
+                  func list(_ count: Int) -> Int {
+                      var total = 0
+                      for _ in 0..<count {
+                          for item in screen.accessNodes() { total += item.names.count }
+                      }
+                      return total
+                  }
+                  func invoke(_ count: Int) {
+                      for index in 0..<count {
+                          screen.perform(node, .named, value: Double(index % 3), text: "")
+                      }
+                  }
+                  let count = 6000
+                  XCTAssertEqual(list(300), 900)
+                  invoke(300)
+                  emitted = 0
+                  let start = DispatchTime.now().uptimeNanoseconds
+                  let total = list(count)
+                  let middle = DispatchTime.now().uptimeNanoseconds
+                  invoke(count)
+                  let end = DispatchTime.now().uptimeNanoseconds
+                  XCTAssertEqual(total, count * 3)
+                  XCTAssertEqual(emitted, count)
+                  print("LOOM_PROBE", side, (middle - start) / UInt64(count), (end - middle) / UInt64(count))
+              }
+          }
+          PROBE
+          cat > summarize.py <<'SUMMARY'
+          import re
+          from pathlib import Path
+          from statistics import median
+          import sys
+
+
+          def report(samples):
+              pairs = [dict() for _ in range(10)]
+              rows = re.findall(r'^LOOM_PROBE (before|after) (\d+) (\d+)$', samples, re.MULTILINE)
+              if len(rows) != 20:
+                  raise ValueError(f'expected 20 test samples, found {len(rows)}')
+              for number, (side, listing, calling) in enumerate(rows):
+                  if side != ('before', 'after', 'after', 'before')[number % 4]:
+                      raise ValueError('bad run order')
+                  values = int(listing), int(calling)
+                  if min(values) <= 0:
+                      raise ValueError('non-positive duration')
+                  pairs[number // 2][side] = values
+              print('### Linux Release, chat row, 10 alternating pairs, 6000 iterations per sample')
+              print()
+              print('| Operation | Before median, ns | After median, ns | Paired median change |')
+              print('| --- | ---: | ---: | ---: |')
+              for index, name in enumerate(('List actions', 'Invoke actions')):
+                  before = [pair['before'][index] for pair in pairs]
+                  after = [pair['after'][index] for pair in pairs]
+                  change = median((a / b - 1) * 100 for b, a in zip(before, after))
+                  print(f'| {name} | {median(before):.1f} | {median(after):.1f} | {change:+.2f}% |')
+              print()
+              print('Positive values mean slower execution. Review the raw samples before reporting performance.')
+              print()
+
+
+          if __name__ == '__main__':
+              report(Path(sys.argv[1]).read_text())
+          SUMMARY
+          cat > validate.py <<'CHECK'
+          from pathlib import Path
+          import re
+          from statistics import median
+          import sys
+
+
+          def check(log, ae):
+              if float(ae.strip().split()[0]) != 0:
+                  raise ValueError('The two captures differ')
+              if len(re.findall(r"^Test Case .*testChatActions.* passed \(", log, re.MULTILINE)) != 20:
+                  raise ValueError('Expected 20 successful chat action tests')
+              samples = re.findall(r"^LOOM_PROBE (before|after) (\d+) (\d+)$", log, re.MULTILINE)
+              if len(samples) != 20 or [row[0] for row in samples] != ['before', 'after', 'after', 'before'] * 5:
+                  raise ValueError('The alternating pairs are incomplete or out of order')
+              slower = []
+              for column, operation in enumerate(('List actions', 'Invoke actions'), 1):
+                  times = [int(row[column]) for row in samples]
+                  if min(times) <= 0:
+                      raise ValueError('Nonpositive sample')
+                  before = times[0::4] + times[3::4]
+                  after = times[1::4] + times[2::4]
+                  change = median((a / b - 1) * 100 for b, a in zip(before, after))
+                  if change > 0:
+                      slower.append(f'{operation} {change:+.3f}%')
+              if slower:
+                  raise ValueError('Slower paired medians: ' + ', '.join(slower))
+
+
+          if __name__ == '__main__':
+              check(Path(sys.argv[1]).read_text(), Path(sys.argv[2]).read_text())
+          CHECK
+          cat > run-comparison.sh <<'SCRIPT'
+          set -euo pipefail
+          out="$PWD/evidence"
+          export LOOM_PROBE_SCENE="$out/chat.loom"
+          runtimes=$(swift -print-target-info | python3 -c 'import json,sys; print(":".join(json.load(sys.stdin)["paths"]["runtimeLibraryPaths"]))')
+          export LD_LIBRARY_PATH="$LOOM_HOST_LIBRARY:$runtimes:${LD_LIBRARY_PATH:-}"
+          cp gpui/tree gpui/digest swift-version.txt "$out/"
+          sha256sum "$LOOM_HOST_LIBRARY/libloom_gpui.so" "$LOOM_PROBE_SCENE" | tee "$out/inputs.txt"
+          for side in before after; do
+            mkdir "$side"
+            tar -xf "$side.tar" -C "$side"
+            expected="$CANDIDATE_SHA"
+            if [[ "$side" == before ]]; then expected="$REFERENCE_SHA"; fi
+            test "$(cat "$side/commit")" = "$expected"
+            cmp gpui/tree "$side/tree"
+            cmp gpui/digest "$side/digest"
+            cmp swift-version.txt "$side/swift-version.txt"
+            (cd "$side" && sha256sum -c binaries)
+            cat "$side/commit" "$side/binaries" | tee -a "$out/inputs.txt"
+            for exe in LoomDesktop LoomDesktopPackageTests.xctest; do
+              test -x "$side/$exe"
+              ldd "$side/$exe" > "$out/$side-$exe.ldd"
+              if grep 'not found' "$out/$side-$exe.ldd"; then exit 1; fi
+              grep -F "$LOOM_HOST_LIBRARY/libloom_gpui.so" "$out/$side-$exe.ldd"
+            done
+            "$side/LoomDesktop" "$LOOM_PROBE_SCENE" --size 300x200 --scale 1 --shot "$out/$side.png"
+            identify -format '%w %h %k\n' "$out/$side.png" | tee "$out/$side-image.txt"
+            awk '$1 != 300 || $2 != 200 || $3 < 2 {exit 1} END {if (NR != 1) exit 1}' "$out/$side-image.txt"
+          done
+          for round in {1..10}; do
+            sides=(before after)
+            if (( round % 2 == 0 )); then sides=(after before); fi
+            for side in "${sides[@]}"; do
+              (
+                cd "$side"
+                export LOOM_PROBE_SIDE="$side"
+                ./LoomDesktopPackageTests.xctest LoomDesktopTests.AccessOrderProbe/testChatActions
+              ) 2>&1 | tee -a "$out/samples.log"
+            done
+          done
+          python3 summarize.py "$out/samples.log" | tee "$out/timing.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          status=0
+          compare -metric AE "$out/before.png" "$out/after.png" "$out/diff.png" 2> "$out/ae.txt" || status=$?
+          printf 'Changed pixels (AE) = %s\n' "$(cat "$out/ae.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$status" -eq 0
+          python3 validate.py "$out/samples.log" "$out/ae.txt"
+          SCRIPT
+          xvfb-run -a -s '-screen 0 1280x1024x24' bash run-comparison.sh 2>&1 | tee evidence/compare.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: paired-chat-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
