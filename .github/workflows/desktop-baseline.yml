@@ -1,0 +1,168 @@
+name: Reproduce desktop checks on the original code
+run-name: 'Desktop checks · 18bf42ff8b2d36e00ae257d3094e548def273177'
+on:
+  push:
+    branches: ['ci/loom-access-3437']
+    paths: [.github/workflows/desktop-baseline.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'maximlafe/Loom'
+    name: ${{ matrix.revision }} / ${{ matrix.suite }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {suite: desktop, os: ubuntu-24.04, revision: before}
+          - {suite: desktop, os: windows-latest, revision: before}
+          - {suite: desktop, os: windows-latest, revision: after}
+    env:
+      CANDIDATE_SHA: '18bf42ff8b2d36e00ae257d3094e548def273177'
+      REFERENCE_SHA: '5c392c7c9f31eb1e5c0e22c11ad6ac78fe484fd4'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      LANG: en_US.UTF-8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep source and documentation line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.revision == 'before' && 'TelegramMessenger/Loom' || 'maximlafe/Loom' }}
+          ref: ${{ matrix.revision == 'before' && env.REFERENCE_SHA || env.CANDIDATE_SHA }}
+          path: ${{ matrix.revision }}
+          persist-credentials: false
+      - name: Check revision and set up evidence directory
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf 'Base %s\nHead %s\n' "$REFERENCE_SHA" "$CANDIDATE_SHA" | tee evidence/revisions.txt
+          for side in before after; do
+            if [[ -d "$side" ]]; then
+              expected="$CANDIDATE_SHA"
+              if [[ "$side" == before ]]; then expected="$REFERENCE_SHA"; fi
+              test "$(git -C "$side" rev-parse HEAD)" = "$expected"
+              git -C "$side" diff --exit-code
+            fi
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: runner.os == 'Windows'
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: b397f2c6753fc89d048ab7162129fa0cc73bd6a2
+          path: telegram
+          persist-credentials: false
+          sparse-checkout: |
+            packages/PlatformServices
+            packages/PlatformIsolation
+            packages/BoundedInflate
+      - name: Install Linux toolchain keys and desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg imagemagick libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config x11-apps xauth xdotool xvfb
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Record Swift and Python versions
+        run: |
+          set -euo pipefail
+          swift --version | tee evidence/swift.txt
+          python3 --version || python --version
+      - uses: ./after/.github/actions/setup-ffmpeg
+        if: runner.os == 'Windows' && matrix.suite == 'desktop' && matrix.revision == 'after'
+      - uses: ./before/.github/actions/setup-ffmpeg
+        if: runner.os == 'Windows' && matrix.suite == 'desktop' && matrix.revision == 'before'
+      - name: Repeat the Linux input method check on the original desktop
+        if: runner.os == 'Linux'
+        working-directory: before/Devkit/desktop
+        env:
+          LOOM_HOST_AVX2: '0'
+        run: |
+          set -euo pipefail
+          ./package.sh
+          out="$PWD/../../../evidence"
+          status=0
+          python3 Tests/ime/check.py replay dist/LoomDesktop 2>&1 | tee "$out/replay.log" || status=$?
+          grep 'DIFFERENT' "$out/replay.log" | tee "$out/differences.log" || true
+          echo "Replay status $status"
+          if [[ "$status" != 0 ]]; then
+            test "$(wc -l < "$out/differences.log")" = 2
+            grep -Fx 'DIFFERENT multiline caret keys "421ababab356"' "$out/differences.log"
+            grep -Fx 'DIFFERENT caret keys past the line limit "!12345678"' "$out/differences.log"
+          fi
+      - name: Use the GPUI DLL manifest flags from package.sh
+        if: runner.os == 'Windows'
+        working-directory: ${{ matrix.revision }}/Devkit/gpui
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          test -f ../desktop/windows/LoomDesktop.exe.manifest
+          name=loom_gpui.dll
+          link=(-- -C "link-arg=-MANIFEST:EMBED,ID=2" -C "link-arg=-MANIFESTUAC:NO" -C "link-arg=-MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df'")
+          library=$(cargo rustc --locked --lib --crate-type cdylib --features capture --message-format=json-render-diagnostics "${link[@]}" | python ../desktop/package-library.py "$name")
+          library=$(cygpath -m "$library")
+          cp "$library/loom_gpui.dll.lib" "$library/loom_gpui.lib"
+          test -s "$library/$name"
+          echo "LOOM_HOST_LIBRARY=$library" >> "$GITHUB_ENV"
+      - name: Supply Telegram's platform services without editing Loom
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          test "$(git -C telegram rev-parse HEAD)" = b397f2c6753fc89d048ab7162129fa0cc73bd6a2
+          test -e telegram/packages/PlatformServices/Package.swift
+          test -e telegram/packages/PlatformIsolation/Package.swift
+          echo "LOOM_PLATFORM_SERVICES=$(cygpath -am telegram/packages/PlatformServices)" >> "$GITHUB_ENV"
+      - name: Exercise accessibility actions, then run the wider suites
+        if: runner.os == 'Windows'
+        working-directory: ${{ matrix.revision }}
+        run: |
+          set -euo pipefail
+          result="$PWD/../evidence"
+          flags=(--build-system native)
+          failed=0
+          export MSYS2_ARG_CONV_EXCL=/STACK:
+          flags+=(-Xlinker /STACK:8388608)
+          cd Devkit/desktop
+          export PATH="$(cygpath -u "$LOOM_HOST_LIBRARY"):$PATH"
+            focus='Access.*Tests|SwipeTests|ChartAccessTests|BusySpeechTests|FieldSpeechTests'
+            expected=(testAssistiveClientsGetTheOptionsAsActions testTheViewsInARowOfferItsSwipeActions testPeriodActionsMoveTheChartAndItsBinding)
+            if [[ "${{ matrix.revision }}" == after ]]; then
+              expected+=(testAnOldSwipeActionCannotRunItsReplacementWithTheSameTitle)
+            fi
+          swift test "${flags[@]}" --filter "$focus" 2>&1 | tee "$result/focus.log" || failed=1
+          for marker in "${expected[@]}"; do
+            grep -E "$marker.*passed" "$result/focus.log" || { echo "::error::Missing passing test $marker"; failed=1; }
+          done
+          if [[ "$failed" == 0 ]]; then
+            swift test "${flags[@]}" --skip-build --filter 'Access|Speech|Swipe|Reorder|Chart|Menu' 2>&1 | tee "$result/full.log" || failed=1
+          fi
+          exit "$failed"
+      - name: Save logs, images and raw samples even when a test fails
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: access-3437-${{ matrix.revision }}-${{ matrix.suite }}-${{ matrix.os }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
